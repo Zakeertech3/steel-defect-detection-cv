@@ -50,6 +50,11 @@ image = (
 )
 
 
+def extract_tensor(features):
+    """Handle both transformers v4 (Tensor) and v5+ (BaseModelOutputWithPooling)."""
+    return features.pooler_output if hasattr(features, "pooler_output") else features
+
+
 def compute_iou(box_a: list[float], box_b: list[float]) -> float:
     x1 = max(box_a[0], box_b[0])
     y1 = max(box_a[1], box_b[1])
@@ -83,18 +88,23 @@ def apply_class_nms(detections: list[dict], iou_threshold: float = 0.5) -> list[
 @app.cls(
     image=image,
     volumes={WEIGHTS_DIR: weights_vol},
+    cpu=4.0,
     memory=4096,
+    enable_memory_snapshot=True,
     timeout=300,
-    scaledown_window=120,
+    scaledown_window=300,
 )
 class DefectDetector:
-    @modal.enter()
+    @modal.enter(snap=True)
     def load_model(self):
         import cv2
+        import torch
         from huggingface_hub import hf_hub_download
+        from PIL import Image
         from rfdetr import RFDETR
         from transformers import CLIPModel, CLIPProcessor
 
+        # 1. Load RF-DETR from persistent volume
         ckpt_path = os.path.join(WEIGHTS_DIR, FILENAME)
         if not os.path.exists(ckpt_path):
             print(f"Downloading {FILENAME} from {REPO_ID}...")
@@ -108,34 +118,63 @@ class DefectDetector:
         native_model = RFDETR.from_checkpoint(ckpt_path, device="cpu")
         self.predictor = native_model.inference(compile=False)
 
-        # OpenCV frontal face cascade
+        # 2. Load OpenCV frontal face cascade
         cascade_path = os.path.join(
             cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
         )
         self.face_cascade = cv2.CascadeClassifier(cascade_path)
 
-        # Cache CLIP model in Modal Volume for fast warm/cold loads
-        if not os.path.exists(CLIP_DIR):
+        # 3. Load CLIP once (reuse in-memory instance if freshly downloaded)
+        if os.path.exists(CLIP_DIR):
+            self.clip_model = CLIPModel.from_pretrained(CLIP_DIR, local_files_only=True)
+            self.clip_processor = CLIPProcessor.from_pretrained(
+                CLIP_DIR, local_files_only=True
+            )
+        else:
             print(f"Downloading {CLIP_MODEL_ID}...")
-            clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
-            clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
-            clip_model.save_pretrained(CLIP_DIR)
-            clip_processor.save_pretrained(CLIP_DIR)
+            self.clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
+            self.clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
+            self.clip_model.save_pretrained(CLIP_DIR)
+            self.clip_processor.save_pretrained(CLIP_DIR)
             weights_vol.commit()
 
-        self.clip_model = CLIPModel.from_pretrained(CLIP_DIR, local_files_only=True)
-        self.clip_processor = CLIPProcessor.from_pretrained(
-            CLIP_DIR, local_files_only=True
-        )
         self.clip_model.eval()
-        print("RF-DETR + OpenCV + CLIP gatekeeper loaded and ready.")
+
+        # 4. Pre-compute and normalize all 7 CLIP text embeddings once at startup
+        all_prompts = STEEL_PROMPTS + NON_STEEL_PROMPTS
+        text_inputs = self.clip_processor(
+            text=all_prompts, return_tensors="pt", padding=True
+        )
+        with torch.no_grad():
+            text_features = extract_tensor(
+                self.clip_model.get_text_features(**text_inputs)
+            )
+            self.text_embeds = text_features / text_features.norm(dim=-1, keepdim=True)
+            self.logit_scale = self.clip_model.logit_scale.exp().detach()
+
+            # Warm up CPU kernels before the memory snapshot is captured
+            dummy = Image.new("RGB", (200, 200), color=(128, 128, 128))
+            _ = self.check_steel_surface(dummy)
+            _ = self.predictor.predict(dummy, threshold=0.35)
+
+        print("RF-DETR + OpenCV + CLIP gatekeeper loaded, warmed up, and ready.")
 
     def check_steel_surface(self, img) -> tuple[bool, str | None]:
         import cv2
         import numpy as np
         import torch
 
-        rgb = np.array(img)
+        # Downscale copy for fast OpenCV + CLIP preprocessing (leaves RF-DETR image untouched)
+        max_dim = 320
+        if max(img.width, img.height) > max_dim:
+            scale = max_dim / max(img.width, img.height)
+            small_img = img.resize(
+                (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+            )
+        else:
+            small_img = img
+
+        rgb = np.array(small_img)
         h, w = rgb.shape[:2]
 
         # Stage 1A: OpenCV HSV color saturation check (steel inspection tiles are grayscale)
@@ -147,10 +186,10 @@ class DefectDetector:
                 f"Rejected by OpenCV color check: image appears to be a full-color photo (saturation {mean_saturation:.1f}/255), whereas NEU-DET steel inspection images are grayscale.",
             )
 
-        # Stage 1B: OpenCV frontal face check
+        # Stage 1B: OpenCV frontal face check on downscaled grayscale copy
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         eq_gray = cv2.equalizeHist(gray)
-        min_face = max(40, min(h, w) // 6)
+        min_face = max(30, min(h, w) // 6)
         faces = self.face_cascade.detectMultiScale(
             eq_gray,
             scaleFactor=1.1,
@@ -163,14 +202,15 @@ class DefectDetector:
                 "Rejected by OpenCV face detector: human face detected in upload. Please upload a hot-rolled steel surface image.",
             )
 
-        # Stage 2: Zero-shot CLIP domain check
-        all_prompts = STEEL_PROMPTS + NON_STEEL_PROMPTS
-        inputs = self.clip_processor(
-            text=all_prompts, images=img, return_tensors="pt", padding=True
-        )
+        # Stage 2: Fast CLIP image-only embedding against pre-computed text embeddings
+        image_inputs = self.clip_processor(images=small_img, return_tensors="pt")
         with torch.no_grad():
-            outputs = self.clip_model(**inputs)
-            probs = outputs.logits_per_image.softmax(dim=-1)[0]
+            image_features = extract_tensor(
+                self.clip_model.get_image_features(**image_inputs)
+            )
+            image_embeds = image_features / image_features.norm(dim=-1, keepdim=True)
+            logits = (image_embeds @ self.text_embeds.T) * self.logit_scale
+            probs = logits.softmax(dim=-1)[0]
 
         steel_score = float(probs[: len(STEEL_PROMPTS)].sum().item())
         if steel_score < 0.45:
@@ -193,7 +233,7 @@ class DefectDetector:
         web_app = FastAPI(
             title="Industrial Steel Defect Detection API",
             description="RF-DETR Small fine-tuned on NEU-DET with OpenCV + CLIP out-of-distribution gatekeeper.",
-            version="1.2.0",
+            version="1.3.0",
         )
 
         web_app.add_middleware(
