@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
+  AlertTriangle,
   Check,
   Code2,
   Copy,
@@ -40,6 +41,8 @@ interface Detection {
 interface PredictionResponse {
   filename: string;
   image_size: { width: number; height: number };
+  is_steel_surface?: boolean;
+  warning?: string | null;
   num_defects: number;
   latency_ms: number;
   detections: Detection[];
@@ -121,12 +124,12 @@ function formatLabel(defectType: string): string {
   return defectType.replace(/_/g, " ").replace(/-/g, " ");
 }
 
-function rectsOverlap(a: PlacedRect, b: PlacedRect): boolean {
+function rectsOverlap(a: PlacedRect, b: PlacedRect, pad: number): boolean {
   return (
-    a.x < b.x + b.w + 4 &&
-    a.x + a.w + 4 > b.x &&
-    a.y < b.y + b.h + 3 &&
-    a.y + a.h + 3 > b.y
+    a.x < b.x + b.w + pad &&
+    a.x + a.w + pad > b.x &&
+    a.y < b.y + b.h + pad &&
+    a.y + a.h + pad > b.y
   );
 }
 
@@ -158,6 +161,8 @@ export default function App() {
       }
     };
   }, [previewUrl]);
+
+  const isRejectedNonSteel = result?.is_steel_surface === false;
 
   // Filter fetched detections live against the current slider threshold
   const thresholdedDetections = useMemo(() => {
@@ -202,7 +207,7 @@ export default function App() {
     ? result.detections.length - thresholdedDetections.length
     : 0;
 
-  // Draw image, bounding boxes, and collision-free labels on canvas
+  // Draw image, bounding boxes, and resolution-scaled labels on canvas
   useEffect(() => {
     if (activeTab !== "inspector" || !previewUrl || !canvasRef.current) return;
     const canvas = canvasRef.current;
@@ -220,6 +225,9 @@ export default function App() {
 
       if (!result || !showBoxes) return;
 
+      // Scale stroke & text proportionally so labels stay crisp on large uploads
+      const uiScale = Math.max(1, Math.max(canvas.width, canvas.height) / 500);
+
       // Pass 1: Bounding boxes
       visibleDetections.forEach(({ det, originalIdx }) => {
         const [x1, y1, x2, y2] = det.bbox_xyxy.map((v) => v * scale);
@@ -236,14 +244,18 @@ export default function App() {
         }
 
         ctx.strokeStyle = color;
-        ctx.lineWidth = isHovered ? 4 : 2.5;
+        ctx.lineWidth = (isHovered ? 4 : 2.5) * uiScale;
         ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
         ctx.restore();
       });
 
       // Pass 2: Labels with automatic collision offset
       const placedLabels: PlacedRect[] = [];
-      ctx.font = "600 12px Inter, system-ui, sans-serif";
+      const fontSize = Math.round(12 * uiScale);
+      const labelH = Math.round(22 * uiScale);
+      const padX = Math.round(7 * uiScale);
+      const margin = Math.round(4 * uiScale);
+      ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
 
       visibleDetections.forEach(({ det, originalIdx }) => {
         const isHovered = hoveredIdx === originalIdx;
@@ -256,10 +268,13 @@ export default function App() {
           det.confidence * 100
         ).toFixed(1)}%`;
 
-        const labelW = ctx.measureText(label).width + 14;
-        const labelH = 22;
-        const labelX = Math.max(4, Math.min(x1, canvas.width - labelW - 4));
-        let labelY = y1 > labelH + 6 ? y1 - labelH - 2 : y1 + 4;
+        const labelW = ctx.measureText(label).width + padX * 2;
+        const labelX = Math.max(
+          margin,
+          Math.min(x1, canvas.width - labelW - margin)
+        );
+        let labelY =
+          y1 > labelH + margin * 1.5 ? y1 - labelH - margin / 2 : y1 + margin;
 
         let candidate: PlacedRect = {
           x: labelX,
@@ -269,12 +284,12 @@ export default function App() {
         };
         let guard = 0;
         while (
-          placedLabels.some((r) => rectsOverlap(candidate, r)) &&
+          placedLabels.some((r) => rectsOverlap(candidate, r, margin)) &&
           guard < 8
         ) {
-          labelY += labelH + 4;
-          if (labelY + labelH > canvas.height - 4) {
-            labelY = 4;
+          labelY += labelH + margin;
+          if (labelY + labelH > canvas.height - margin) {
+            labelY = margin;
             break;
           }
           candidate = { x: labelX, y: labelY, w: labelW, h: labelH };
@@ -288,7 +303,11 @@ export default function App() {
         ctx.fillRect(candidate.x, candidate.y, candidate.w, candidate.h);
 
         ctx.fillStyle = "#ffffff";
-        ctx.fillText(label, candidate.x + 7, candidate.y + 15);
+        ctx.fillText(
+          label,
+          candidate.x + padX,
+          candidate.y + Math.round(15 * uiScale)
+        );
         ctx.restore();
       });
     };
@@ -303,7 +322,11 @@ export default function App() {
     visibleDetections,
   ]);
 
-  const runInspection = async (fileToInspect: File, activeThreshold: number) => {
+  const runInspection = async (
+    fileToInspect: File,
+    activeThreshold: number,
+    force = false
+  ) => {
     setLoading(true);
     setError(null);
     setHoveredIdx(null);
@@ -313,13 +336,14 @@ export default function App() {
       const formData = new FormData();
       formData.append("file", fileToInspect);
 
-      const response = await fetch(
-        `${API_URL}/predict?threshold=${API_FLOOR_THRESHOLD.toFixed(2)}`,
-        {
-          method: "POST",
-          body: formData,
-        }
-      );
+      const url = `${API_URL}/predict?threshold=${API_FLOOR_THRESHOLD.toFixed(
+        2
+      )}${force ? "&force=true" : ""}`;
+
+      const response = await fetch(url, {
+        method: "POST",
+        body: formData,
+      });
 
       if (!response.ok) {
         throw new Error(`API error (${response.status})`);
@@ -328,12 +352,18 @@ export default function App() {
       const data: PredictionResponse = await response.json();
       setResult(data);
 
-      const visibleCount = data.detections.filter(
-        (d) => d.confidence >= activeThreshold
-      ).length;
-      toast.success(
-        `Found ${visibleCount} defect${visibleCount === 1 ? "" : "s"} (≥${Math.round(activeThreshold * 100)}%) in ${Math.round(data.latency_ms)} ms`
-      );
+      if (data.is_steel_surface === false) {
+        toast.warning("Non-steel image detected — inspection skipped.");
+      } else {
+        const visibleCount = data.detections.filter(
+          (d) => d.confidence >= activeThreshold
+        ).length;
+        toast.success(
+          `Found ${visibleCount} defect${visibleCount === 1 ? "" : "s"} (≥${Math.round(
+            activeThreshold * 100
+          )}%) in ${Math.round(data.latency_ms)} ms`
+        );
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to run inspection.";
@@ -595,7 +625,9 @@ export default function App() {
                     }}
                   />
                   <div className="flex justify-between text-[11px] text-[#7A756B]">
-                    <span>{Math.round(API_FLOOR_THRESHOLD * 100)}% (High Recall)</span>
+                    <span>
+                      {Math.round(API_FLOOR_THRESHOLD * 100)}% (High Recall)
+                    </span>
                     <span>95% (High Precision)</span>
                   </div>
                 </div>
@@ -674,7 +706,9 @@ export default function App() {
                     <div className="rounded-lg border border-[#E5E1D8] bg-[#FAF9F5] p-2.5 text-center">
                       <p className="text-[11px] text-[#6B675E]">Defects</p>
                       <p className="mt-0.5 text-base font-semibold text-[#141413]">
-                        {thresholdedDetections.length}
+                        {isRejectedNonSteel
+                          ? "—"
+                          : thresholdedDetections.length}
                       </p>
                     </div>
                     <div className="rounded-lg border border-[#E5E1D8] bg-[#FAF9F5] p-2.5 text-center">
@@ -692,125 +726,162 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Per-Class Filter Pills */}
-                  {detectedClasses.length > 0 && (
-                    <div className="space-y-2">
-                      <p className="text-xs font-medium text-[#6B675E]">
-                        Filter by Class
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedClassFilter(null)}
-                          className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
-                            activeClassFilter === null
-                              ? "border-[#141413] bg-[#141413] text-[#F6F4EE]"
-                              : "border-[#E5E1D8] bg-[#FAF9F5] text-[#6B675E] hover:border-[#141413]/40 hover:text-[#141413]"
-                          }`}
-                        >
-                          All ({thresholdedDetections.length})
-                        </button>
-                        {detectedClasses.map(([cls, count]) => (
-                          <button
-                            key={cls}
-                            type="button"
-                            onClick={() =>
-                              setSelectedClassFilter(
-                                activeClassFilter === cls ? null : cls
-                              )
-                            }
-                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium capitalize transition ${
-                              activeClassFilter === cls
-                                ? "border-[#141413] bg-[#141413] text-[#F6F4EE]"
-                                : "border-[#E5E1D8] bg-[#FAF9F5] text-[#141413] hover:border-[#141413]/40"
-                            }`}
-                          >
-                            <span
-                              className="h-2 w-2 rounded-full"
-                              style={{ backgroundColor: getColor(cls) }}
-                            />
-                            {formatLabel(cls)} ({count})
-                          </button>
-                        ))}
+                  {isRejectedNonSteel ? (
+                    <div className="space-y-3 rounded-lg border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950">
+                      <div className="flex items-start gap-2.5">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                        <div className="space-y-1">
+                          <p className="font-semibold text-amber-950">
+                            Not a Steel Surface Image
+                          </p>
+                          <p className="leading-relaxed text-amber-900">
+                            {result.warning ||
+                              "Upload did not pass the OpenCV + CLIP steel surface check."}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                  )}
-
-                  {/* Interactive Detections List */}
-                  {visibleDetections.length === 0 ? (
-                    <div className="rounded-lg border border-[#E5E1D8] bg-[#FAF9F5] p-4 text-center text-xs text-[#6B675E]">
-                      {hiddenBelowThresholdCount > 0 ? (
-                        <>
-                          No defects above {Math.round(threshold * 100)}%.{" "}
-                          <span className="font-medium text-[#141413]">
-                            {hiddenBelowThresholdCount} lower-confidence
-                            detection{hiddenBelowThresholdCount === 1 ? "" : "s"}
-                          </span>{" "}
-                          found down to {Math.round(API_FLOOR_THRESHOLD * 100)}%
-                          &mdash;slide left to reveal.
-                        </>
-                      ) : (
-                        <>
-                          No defects detected above{" "}
-                          {Math.round(API_FLOOR_THRESHOLD * 100)}% confidence.
-                        </>
-                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={!selectedFile || loading}
+                        onClick={() =>
+                          selectedFile &&
+                          runInspection(selectedFile, threshold, true)
+                        }
+                        className="h-7 w-full border-amber-400 bg-white text-xs text-amber-950 hover:bg-amber-100"
+                      >
+                        Run RF-DETR Anyway (Bypass Filter)
+                      </Button>
                     </div>
                   ) : (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-xs text-[#6B675E]">
-                        <span className="font-medium">
-                          Detections (hover to isolate box)
-                        </span>
-                        {hiddenBelowThresholdCount > 0 && (
-                          <span className="text-[11px] text-[#7A756B]">
-                            +{hiddenBelowThresholdCount} below{" "}
-                            {Math.round(threshold * 100)}%
-                          </span>
-                        )}
-                      </div>
-                      <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
-                        {visibleDetections.map(({ det, originalIdx }) => (
-                          <div
-                            key={originalIdx}
-                            onMouseEnter={() => setHoveredIdx(originalIdx)}
-                            onMouseLeave={() => setHoveredIdx(null)}
-                            className={`flex items-center justify-between rounded-lg border px-3 py-2 text-sm transition ${
-                              hoveredIdx === originalIdx
-                                ? "border-[#141413] bg-[#F2EFE8]"
-                                : "border-[#E5E1D8] bg-[#FAF9F5] hover:border-[#141413]/40"
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5">
-                              <span
-                                className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                style={{
-                                  backgroundColor: getColor(det.defect_type),
-                                }}
-                              />
-                              <div>
-                                <p className="font-medium capitalize text-[#141413]">
-                                  {formatLabel(det.defect_type)}
-                                </p>
-                                <p className="font-mono text-[10px] text-[#7A756B]">
-                                  [
-                                  {det.bbox_xyxy
-                                    .map((v) => Math.round(v))
-                                    .join(", ")}
-                                  ]
-                                </p>
-                              </div>
-                            </div>
-                            <Badge
-                              variant="secondary"
-                              className="border border-[#E5E1D8] bg-white font-mono text-[#141413]"
+                    <>
+                      {/* Per-Class Filter Pills */}
+                      {detectedClasses.length > 0 && (
+                        <div className="space-y-2">
+                          <p className="text-xs font-medium text-[#6B675E]">
+                            Filter by Class
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedClassFilter(null)}
+                              className={`rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                                activeClassFilter === null
+                                  ? "border-[#141413] bg-[#141413] text-[#F6F4EE]"
+                                  : "border-[#E5E1D8] bg-[#FAF9F5] text-[#6B675E] hover:border-[#141413]/40 hover:text-[#141413]"
+                              }`}
                             >
-                              {(det.confidence * 100).toFixed(1)}%
-                            </Badge>
+                              All ({thresholdedDetections.length})
+                            </button>
+                            {detectedClasses.map(([cls, count]) => (
+                              <button
+                                key={cls}
+                                type="button"
+                                onClick={() =>
+                                  setSelectedClassFilter(
+                                    activeClassFilter === cls ? null : cls
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium capitalize transition ${
+                                  activeClassFilter === cls
+                                    ? "border-[#141413] bg-[#141413] text-[#F6F4EE]"
+                                    : "border-[#E5E1D8] bg-[#FAF9F5] text-[#141413] hover:border-[#141413]/40"
+                                }`}
+                              >
+                                <span
+                                  className="h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: getColor(cls) }}
+                                />
+                                {formatLabel(cls)} ({count})
+                              </button>
+                            ))}
                           </div>
-                        ))}
-                      </div>
-                    </div>
+                        </div>
+                      )}
+
+                      {/* Interactive Detections List */}
+                      {visibleDetections.length === 0 ? (
+                        <div className="rounded-lg border border-[#E5E1D8] bg-[#FAF9F5] p-4 text-center text-xs text-[#6B675E]">
+                          {hiddenBelowThresholdCount > 0 ? (
+                            <>
+                              No defects above {Math.round(threshold * 100)}%.{" "}
+                              <span className="font-medium text-[#141413]">
+                                {hiddenBelowThresholdCount} lower-confidence
+                                detection
+                                {hiddenBelowThresholdCount === 1 ? "" : "s"}
+                              </span>{" "}
+                              found down to{" "}
+                              {Math.round(API_FLOOR_THRESHOLD * 100)}%
+                              &mdash;slide left to reveal.
+                            </>
+                          ) : (
+                            <>
+                              No defects detected above{" "}
+                              {Math.round(API_FLOOR_THRESHOLD * 100)}%
+                              confidence.
+                            </>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-xs text-[#6B675E]">
+                            <span className="font-medium">
+                              Detections (hover to isolate box)
+                            </span>
+                            {hiddenBelowThresholdCount > 0 && (
+                              <span className="text-[11px] text-[#7A756B]">
+                                +{hiddenBelowThresholdCount} below{" "}
+                                {Math.round(threshold * 100)}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                            {visibleDetections.map(({ det, originalIdx }) => (
+                              <div
+                                key={originalIdx}
+                                onMouseEnter={() => setHoveredIdx(originalIdx)}
+                                onMouseLeave={() => setHoveredIdx(null)}
+                                className={`flex items-center justify-between rounded-lg border px-3 py-2 text-sm transition ${
+                                  hoveredIdx === originalIdx
+                                    ? "border-[#141413] bg-[#F2EFE8]"
+                                    : "border-[#E5E1D8] bg-[#FAF9F5] hover:border-[#141413]/40"
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                    style={{
+                                      backgroundColor: getColor(
+                                        det.defect_type
+                                      ),
+                                    }}
+                                  />
+                                  <div>
+                                    <p className="font-medium capitalize text-[#141413]">
+                                      {formatLabel(det.defect_type)}
+                                    </p>
+                                    <p className="font-mono text-[10px] text-[#7A756B]">
+                                      [
+                                      {det.bbox_xyxy
+                                        .map((v) => Math.round(v))
+                                        .join(", ")}
+                                      ]
+                                    </p>
+                                  </div>
+                                </div>
+                                <Badge
+                                  variant="secondary"
+                                  className="border border-[#E5E1D8] bg-white font-mono text-[#141413]"
+                                >
+                                  {(det.confidence * 100).toFixed(1)}%
+                                </Badge>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </CardContent>
               </Card>
@@ -857,6 +928,34 @@ export default function App() {
                     >
                       {({ zoomIn, zoomOut, resetTransform }) => (
                         <div className="space-y-3">
+                          {/* Non-steel gatekeeper banner */}
+                          {isRejectedNonSteel && (
+                            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                              <div className="flex items-start gap-2.5">
+                                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                                <div>
+                                  <span className="font-semibold">
+                                    Out-of-distribution image blocked:
+                                  </span>{" "}
+                                  {result?.warning}
+                                </div>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={!selectedFile || loading}
+                                onClick={() =>
+                                  selectedFile &&
+                                  runInspection(selectedFile, threshold, true)
+                                }
+                                className="h-7 shrink-0 border-amber-400 bg-white text-xs text-amber-950 hover:bg-amber-100"
+                              >
+                                Run Anyway
+                              </Button>
+                            </div>
+                          )}
+
                           {/* Canvas Toolbar */}
                           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E1D8] bg-[#FAF9F5] px-3 py-2">
                             <div className="flex items-center gap-1.5">
