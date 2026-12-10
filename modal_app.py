@@ -45,7 +45,13 @@ image = (
         "fastapi[standard]",
         "python-multipart",
         "pillow",
-        "opencv-python-headless",
+    )
+    # Remove any conflicting OpenCV 5.x wheels pulled by rfdetr/supervision,
+    # then install only OpenCV 4.12 headless (verified headless + Haar cascade support)
+    .run_commands(
+        "pip uninstall -y opencv-python opencv-contrib-python opencv-python-headless opencv-contrib-python-headless || true",
+        "pip install --no-cache-dir opencv-python-headless==4.12.0.88",
+        'python -c "import os, cv2; p = os.path.join(cv2.data.haarcascades, \'haarcascade_frontalface_default.xml\'); c = cv2.CascadeClassifier(p); assert not c.empty(), \'Failed to load Haar cascade\'; print(\'OpenCV verified:\', cv2.__version__)"',
     )
 )
 
@@ -118,14 +124,20 @@ class DefectDetector:
         native_model = RFDETR.from_checkpoint(ckpt_path, device="cpu")
         self.predictor = native_model.inference(compile=False)
 
-        # 2. Load OpenCV frontal face cascade
-        cascade_path = os.path.join(
-            cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
-        )
-        self.face_cascade = cv2.CascadeClassifier(cascade_path)
+        # 2. Load OpenCV frontal face cascade (OpenCV 4.12 headless)
+        self.face_cascade = None
+        if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+            cascade_path = os.path.join(
+                cv2.data.haarcascades, "haarcascade_frontalface_default.xml"
+            )
+            if os.path.exists(cascade_path):
+                cascade = cv2.CascadeClassifier(cascade_path)
+                if not cascade.empty():
+                    self.face_cascade = cascade
 
-        # 3. Load CLIP once (reuse in-memory instance if freshly downloaded)
-        if os.path.exists(CLIP_DIR):
+        # 3. Load CLIP once (verify config.json exists before using local_files_only)
+        clip_config_path = os.path.join(CLIP_DIR, "config.json")
+        if os.path.exists(clip_config_path):
             self.clip_model = CLIPModel.from_pretrained(CLIP_DIR, local_files_only=True)
             self.clip_processor = CLIPProcessor.from_pretrained(
                 CLIP_DIR, local_files_only=True
@@ -134,6 +146,7 @@ class DefectDetector:
             print(f"Downloading {CLIP_MODEL_ID}...")
             self.clip_model = CLIPModel.from_pretrained(CLIP_MODEL_ID)
             self.clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_ID)
+            os.makedirs(CLIP_DIR, exist_ok=True)
             self.clip_model.save_pretrained(CLIP_DIR)
             self.clip_processor.save_pretrained(CLIP_DIR)
             weights_vol.commit()
@@ -152,7 +165,7 @@ class DefectDetector:
             self.text_embeds = text_features / text_features.norm(dim=-1, keepdim=True)
             self.logit_scale = self.clip_model.logit_scale.exp().detach()
 
-            # Warm up CPU kernels before the memory snapshot is captured
+            # Warm up CPU kernels before capturing the Modal memory snapshot
             dummy = Image.new("RGB", (200, 200), color=(128, 128, 128))
             _ = self.check_steel_surface(dummy)
             _ = self.predictor.predict(dummy, threshold=0.35)
@@ -187,20 +200,21 @@ class DefectDetector:
             )
 
         # Stage 1B: OpenCV frontal face check on downscaled grayscale copy
-        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        eq_gray = cv2.equalizeHist(gray)
-        min_face = max(30, min(h, w) // 6)
-        faces = self.face_cascade.detectMultiScale(
-            eq_gray,
-            scaleFactor=1.1,
-            minNeighbors=6,
-            minSize=(min_face, min_face),
-        )
-        if len(faces) > 0:
-            return (
-                False,
-                "Rejected by OpenCV face detector: human face detected in upload. Please upload a hot-rolled steel surface image.",
+        if self.face_cascade is not None:
+            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+            eq_gray = cv2.equalizeHist(gray)
+            min_face = max(30, min(h, w) // 6)
+            faces = self.face_cascade.detectMultiScale(
+                eq_gray,
+                scaleFactor=1.1,
+                minNeighbors=6,
+                minSize=(min_face, min_face),
             )
+            if len(faces) > 0:
+                return (
+                    False,
+                    "Rejected by OpenCV face detector: human face detected in upload. Please upload a hot-rolled steel surface image.",
+                )
 
         # Stage 2: Fast CLIP image-only embedding against pre-computed text embeddings
         image_inputs = self.clip_processor(images=small_img, return_tensors="pt")
@@ -233,7 +247,7 @@ class DefectDetector:
         web_app = FastAPI(
             title="Industrial Steel Defect Detection API",
             description="RF-DETR Small fine-tuned on NEU-DET with OpenCV + CLIP out-of-distribution gatekeeper.",
-            version="1.3.0",
+            version="1.3.1",
         )
 
         web_app.add_middleware(
